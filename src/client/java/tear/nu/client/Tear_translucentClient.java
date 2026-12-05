@@ -28,8 +28,10 @@ import java.util.Properties;
 import java.util.Set;
 
 public class Tear_translucentClient implements ClientModInitializer {
-    private static final float MODEL_MIN = 795056f;
-    private static final float MODEL_MAX = 795106f;
+    private static final float DEFAULT_MODEL_MIN = 795056f;
+    private static final float DEFAULT_MODEL_MAX = 795157f;
+    private static volatile float modelMin = DEFAULT_MODEL_MIN;
+    private static volatile float modelMax = DEFAULT_MODEL_MAX;
     private static final int DEFAULT_PERCENT = 85;
 
     /** -1 = 書き換えない、0〜100 = 透明度(%)。100で完全に透明 */
@@ -57,7 +59,13 @@ public class Tear_translucentClient implements ClientModInitializer {
                 props.getProperty("transparency", String.valueOf(DEFAULT_PERCENT)).trim()));
             riftPercent = clamp(Integer.parseInt(
                 props.getProperty("riftbound_transparency", String.valueOf(normalPercent)).trim()));
+            modelMin = Float.parseFloat(
+                props.getProperty("model_min", String.valueOf((long) DEFAULT_MODEL_MIN)).trim());
+            modelMax = Float.parseFloat(
+                props.getProperty("model_max", String.valueOf((long) DEFAULT_MODEL_MAX)).trim());
         } catch (IOException | NumberFormatException e) {
+            modelMin = DEFAULT_MODEL_MIN;
+            modelMax = DEFAULT_MODEL_MAX;
             normalPercent = DEFAULT_PERCENT;
             riftPercent = DEFAULT_PERCENT;
         }
@@ -67,6 +75,8 @@ public class Tear_translucentClient implements ClientModInitializer {
         Properties props = new Properties();
         props.setProperty("transparency", String.valueOf(normalPercent));
         props.setProperty("riftbound_transparency", String.valueOf(riftPercent));
+        props.setProperty("model_min", String.valueOf((long) modelMin));
+        props.setProperty("model_max", String.valueOf((long) modelMax));
         try (Writer w = Files.newBufferedWriter(configPath())) {
             props.store(w, "Dimensional Tear transparency: 0-100 (100 = invisible), -1 = off");
         } catch (IOException ignored) {
@@ -136,7 +146,7 @@ public class Tear_translucentClient implements ClientModInitializer {
     private static boolean isShard(CustomModelData cmd) {
         if (cmd == null || cmd.floats().isEmpty()) return false;
         float f = cmd.floats().get(0);
-        return f >= MODEL_MIN && f <= MODEL_MAX;
+        return f >= modelMin && f <= modelMax;
     }
 
     private static List<String> describe(Minecraft mc) {
