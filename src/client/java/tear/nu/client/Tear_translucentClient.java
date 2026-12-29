@@ -33,6 +33,11 @@ public class Tear_translucentClient implements ClientModInitializer {
     private static volatile float modelMin = DEFAULT_MODEL_MIN;
     private static volatile float modelMax = DEFAULT_MODEL_MAX;
     private static final int DEFAULT_PERCENT = 85;
+    private static final float BIG_MODEL_MIN = 100000f;
+    private static final int MIN_GROUP_SIZE = 20;
+
+    private record Candidate(Entity entity, SynchedEntityData.DataValue<?> dv,
+                             ItemStack stack, CustomModelData cmd) {}
 
     /** -1 = 書き換えない、0〜100 = 透明度(%)。100で完全に透明 */
     private static volatile int normalPercent = DEFAULT_PERCENT;
@@ -134,7 +139,12 @@ public class Tear_translucentClient implements ClientModInitializer {
                         ctx.getSource().sendFeedback(Component.literal(line));
                     }
                     return 1;
-                }))));
+                }))
+                .then(ClientCommandManager.literal("dump").executes(ctx -> {
+                    dump(Minecraft.getInstance(), c -> ctx.getSource().sendFeedback(c));
+                    return 1;
+                }))
+            ));
     }
 
     /** 破片の親(root)が何かに乗っていれば Riftbound とみなす */
@@ -144,9 +154,8 @@ public class Tear_translucentClient implements ClientModInitializer {
     }
 
     private static boolean isShard(CustomModelData cmd) {
-        if (cmd == null || cmd.floats().isEmpty()) return false;
-        float f = cmd.floats().get(0);
-        return f >= modelMin && f <= modelMax;
+        return cmd != null && !cmd.floats().isEmpty() && !cmd.colors().isEmpty()
+            && cmd.floats().get(0) >= BIG_MODEL_MIN;
     }
 
     private static List<String> describe(Minecraft mc) {
@@ -182,37 +191,93 @@ public class Tear_translucentClient implements ClientModInitializer {
     private static void onTick(Minecraft mc) {
         if (mc.level == null || (normalPercent < 0 && riftPercent < 0)) return;
 
+        List<Candidate> cands = new ArrayList<>();
+        java.util.Map<Integer, Integer> perRoot = new java.util.HashMap<>();
+
+        // 1周目：候補を集めて、親ごとの個数を数える
         for (Entity e : mc.level.entitiesForRendering()) {
             if (e.getType() != EntityType.ITEM_DISPLAY) continue;
+            Entity root = e.getVehicle();
+            if (root == null) continue;
 
-            SynchedEntityData data = e.getEntityData();
-            var values = data.getNonDefaultValues();
+            var values = e.getEntityData().getNonDefaultValues();
             if (values == null) continue;
 
             for (var dv : values) {
                 if (!(dv.value() instanceof ItemStack stack) || stack.isEmpty()) continue;
-
                 CustomModelData cmd = stack.get(DataComponents.CUSTOM_MODEL_DATA);
-                if (!isShard(cmd) || cmd.colors().isEmpty()) continue;
-
-                int target = isRiftbound(e) ? riftPercent : normalPercent;
-                if (target < 0) continue;
-
-                int orig = cmd.colors().get(0);
-                int newColor = (target << 16) | (orig & 0xFFFF);
-                if (newColor == orig) continue;
-
-                List<Integer> colors = new ArrayList<>(cmd.colors());
-                colors.set(0, newColor);
-
-                ItemStack copy = stack.copy();
-                copy.set(DataComponents.CUSTOM_MODEL_DATA,
-                    new CustomModelData(cmd.floats(), cmd.flags(), cmd.strings(), colors));
-
-                EntityDataAccessor<ItemStack> acc =
-                    (EntityDataAccessor<ItemStack>) (EntityDataAccessor<?>) dv.serializer().createAccessor(dv.id());
-                data.set(acc, copy);
+                if (!isShard(cmd)) continue;
+                cands.add(new Candidate(e, dv, stack, cmd));
+                perRoot.merge(root.getId(), 1, Integer::sum);
             }
+        }
+
+        // 2周目：一定数以上まとまっているものだけ書き換える
+        for (Candidate c : cands) {
+            if (perRoot.getOrDefault(c.entity().getVehicle().getId(), 0) < MIN_GROUP_SIZE) continue;
+
+            int target = isRiftbound(c.entity()) ? riftPercent : normalPercent;
+            if (target < 0) continue;
+
+            int orig = c.cmd().colors().get(0);
+            int newColor = (target << 16) | (orig & 0xFFFF);
+            if (newColor == orig) continue;
+
+            List<Integer> colors = new ArrayList<>(c.cmd().colors());
+            colors.set(0, newColor);
+
+            ItemStack copy = c.stack().copy();
+            copy.set(DataComponents.CUSTOM_MODEL_DATA,
+                new CustomModelData(c.cmd().floats(), c.cmd().flags(), c.cmd().strings(), colors));
+
+            EntityDataAccessor<ItemStack> acc = (EntityDataAccessor<ItemStack>)
+                (EntityDataAccessor<?>) c.dv().serializer().createAccessor(c.dv().id());
+            c.entity().getEntityData().set(acc, copy);
+        }
+    }
+
+    private static void dump(Minecraft mc, java.util.function.Consumer<Component> chat) {
+        if (mc.level == null || mc.player == null) return;
+        java.util.Map<String, double[]> groups = new java.util.TreeMap<>();
+        int shown = 0;
+
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (e.getType() != EntityType.ITEM_DISPLAY) continue;
+            if (e.distanceToSqr(mc.player) > 30 * 30) continue;
+
+            String item = "-";
+            var values = e.getEntityData().getNonDefaultValues();
+            if (values != null) {
+                for (var dv : values) {
+                    if (dv.value() instanceof ItemStack s && !s.isEmpty()) {
+                        item = s.getItem() + " " + s.getComponentsPatch();
+                        CustomModelData cmd = s.get(DataComponents.CUSTOM_MODEL_DATA);
+                        if (cmd != null && !cmd.floats().isEmpty()) {
+                            double f = cmd.floats().get(0);
+                            String key = (f >= 100000 ? "大(100000以上)" : "小") + " colors=" + cmd.colors();
+                            double[] g = groups.computeIfAbsent(key,
+                                k -> new double[]{0, Double.MAX_VALUE, -Double.MAX_VALUE});
+                            g[0]++;
+                            g[1] = Math.min(g[1], f);
+                            g[2] = Math.max(g[2], f);
+                        }
+                    }
+                }
+            }
+
+            System.out.println("[teardump] " + String.format(
+                "id=%d pos=(%.2f, %.2f, %.2f) vehicle=%s item=%s",
+                e.getId(), e.getX(), e.getY(), e.getZ(),
+                e.getVehicle() != null ? String.valueOf(e.getVehicle().getId()) : "none",
+                item));
+            shown++;
+        }
+
+        chat.accept(Component.literal("item_display " + shown + "件 (詳細は latest.log)"));
+        for (var en : groups.entrySet()) {
+            double[] g = en.getValue();
+            chat.accept(Component.literal(String.format(
+                "%s : %d件 floats=%.0f〜%.0f", en.getKey(), (int) g[0], g[1], g[2])));
         }
     }
 }
